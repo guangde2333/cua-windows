@@ -22,10 +22,9 @@
 
 - [发布归档](dist/DSH-CUA-Windows-Legacy-v1.1.0-dsh-0.3.0-rc.5.zip) 与 [SHA-256 校验文件](dist/DSH-CUA-Windows-Legacy-v1.1.0-dsh-0.3.0-rc.5.zip.sha256)：归档内共 51 个文件，其中 39 个 helper 运行文件、8 个 bundle 文件、补丁、安装脚本、技术文档及逐文件清单 `SHA256SUMS.txt`。
 - [技术文档](docs/TECHNICAL.md)：部署、限制、兼容性核查、回滚及验证证据。
-- [安装脚本](release/install.ps1)：仅在指定目录解出 bundle/helper 并把**副本**的 `helperPath` 改写为该目录的绝对路径；不直接改 DSH profile。
-- [源码补丁](release/patches/cua-windows-rc5-legacy-compat.patch)：相对上游 `dsh-v0.3.0-rc.5` 的三个 native 文件改动。
 - [许可](LICENSE)、[非官方与许可说明](NOTICE.md)、[第三方声明](THIRD_PARTY_NOTICES.md) 以及 [随附许可文本](licenses/)。
-- `release/` 是已校验归档的解压内容，便于审阅文本、补丁和运行安装脚本。
+
+安装脚本 `install.ps1`、相对上游的三个 native 文件补丁 `patches/cua-windows-rc5-legacy-compat.patch` 以及逐文件清单 `SHA256SUMS.txt` 完整保存在发布归档内。它只在指定目录解出 bundle/helper 并把**副本**的 `helperPath` 改写为该目录的绝对路径，不直接改 DSH profile。
 
 ## 快速开始
 
@@ -48,7 +47,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Temp\dsh-cua-pkg\install.
 - 仅用于精确匹配的 DSH `0.3.0-rc.5`。不要为其他 DSH 版本改版本号、删除引擎检查或申请版本豁免；应重新核对上游源码、构建并回归后再发新版本。
 - GDI `PrintWindow` 是旧系统回退，不等价于 Windows Graphics Capture。受 DRM、部分 GPU/硬件加速直绘、游戏、特殊遮挡等影响，截图可能失败或为黑图；最小化窗口会被拒绝。
 - 保留官方 provider、应用同意、前台规则、审计及权限模型；不要关闭系统安全功能。
-- 归档由原作者使用 rc.5 官方源码重新构建并实机验证。仓库中的 `release/` 仅是该归档的展开内容；未重新编译或替换二进制。
+- 归档由原作者使用 rc.5 官方源码重新构建并实机验证；本次上传未重新编译或替换归档内的二进制。
 
 ## 许可与第三方依赖
 
