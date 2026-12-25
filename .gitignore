@@ -1,0 +1,4 @@
+.validation/
+.DS_Store
+Thumbs.db
+*.log
