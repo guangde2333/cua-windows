@@ -1,0 +1,174 @@
+--- a/native/entry/Program.cs
++++ b/native/entry/Program.cs
+@@ -7,9 +7,12 @@
+ 
+ try
+ {
+-    if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
++    // COMPAT: the upstream helper accepts Windows 10 2004 (19041) and later only.
++    // This workspace fork accepts the verified Windows 10 1809 baseline (17763);
++    // WindowCapture selects its legacy GDI path on builds before 19041.
++    if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763))
+     {
+-        throw new NativeFailure("UNSUPPORTED", "Windows CUA requires Windows 10 build 19041 or later");
++        throw new NativeFailure("UNSUPPORTED", "This Windows CUA compatibility build requires Windows 10 build 17763 or later");
+     }
+ 
+     var serve = new Option<bool>("--serve") { Arity = ArgumentArity.Zero };
+--- a/native/entry/WindowCapture.cs
++++ b/native/entry/WindowCapture.cs
+@@ -13,10 +13,22 @@
+ 
+ internal sealed class WindowCapture
+ {
+-    internal static bool IsSupported => GraphicsCaptureSession.IsSupported();
++    // COMPAT: GraphicsCaptureSession.IsSupported() returns true on 17763 even though the Win32
++    // capture interop used below is unavailable there. Only trust WGC on its supported build
++    // floor (19041 covers both the 1903 Win32 interop and the 2004 cursor-capture property).
++    private static bool UseModernCapture => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041)
++        && GraphicsCaptureSession.IsSupported();
++
++    // Report capture as available when either the original WGC path or the legacy GDI
++    // fallback for Windows 10 1809-or-later builds is usable.
++    internal static bool IsSupported => UseModernCapture || LegacyWindowCapture.IsSupported;
+ 
+     internal async Task<object> Capture(AppState app, WindowState window, RequestContext context)
+     {
++        // COMPAT: keep the upstream implementation unchanged on modern Windows; use the
++        // tested GDI PrintWindow backend on builds below the original provider floor.
++        if (!UseModernCapture)
++            return await LegacyWindowCapture.CaptureAsync(app, window, context).ConfigureAwait(false);
+         var geometry = window.Geometry(app, context);
+         using var bitmap = await CaptureBitmap(window.Handle, context);
+         // Capture pixels can differ from the visible window bounds; the Host maps screenshot pixels to those bounds.
+--- /dev/null
++++ b/native/entry/LegacyWindowCapture.cs
+@@ -0,0 +1,128 @@
++// COMPAT: legacy per-window screenshot backend for Windows 10 builds before 19041.
++// The upstream Windows Graphics Capture path needs IGraphicsCaptureItemInterop.CreateForWindow
++// (Windows 10 1903/18362+) and GraphicsCaptureSession.IsCursorCaptureEnabled (Windows 10
++// 2004/19041+). On the verified 1809/17763 baseline this file substitutes GDI PrintWindow
++// with PW_RENDERFULLCONTENT and preserves the native reply shape and window coordinates.
++using System.Drawing;
++using System.Drawing.Imaging;
++using System.Globalization;
++using System.Runtime.InteropServices;
++using DeepSeek.Cua.Protocol;
++
++namespace DeepSeek.Cua.Windows;
++
++internal static class LegacyWindowCapture
++{
++    private const uint PwRenderFullContent = 0x00000002;
++    private const int PerMonitorAwareV2 = -4;
++    private const int MaximumDimension = 32768;
++
++    // PrintWindow(PW_RENDERFULLCONTENT) exists on Windows 8.1+. This fork is only advertised
++    // and reachable on Windows 10 1809 (17763) or later because Program.cs enforces that floor.
++    internal static bool IsSupported => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763);
++
++    internal static Task<object> CaptureAsync(AppState app, WindowState window, RequestContext context)
++    {
++        // PrintWindow and GDI+ bitmap encoding are synchronous. Run them on a worker so the
++        // helper's async message loop remains free to service cancellation and its deadline.
++        return Task.Run(() => Capture(app, window, context), context.Cancellation);
++    }
++
++    private static object Capture(AppState app, WindowState window, RequestContext context)
++    {
++        context.Check();
++        var geometry = window.Geometry(app, context);
++        if (Win32.IsIconic(window.Handle))
++            throw new NativeFailure("WINDOW_MINIMIZED", "Cannot capture a minimized window");
++        if (geometry.Pixels.Width <= 0 || geometry.Pixels.Height <= 0)
++            throw new NativeFailure("WINDOW_CHANGED", "The window has no usable capture size");
++
++        // Capture runs on a worker-pool thread. Set PerMonitorV2 explicitly for the duration so
++        // GetWindowRect/PrintWindow use physical pixels on mixed-DPI desktops.
++        nint previousContext = Win32.SetThreadDpiAwarenessContext(PerMonitorAwareV2);
++        try
++        {
++            var (raw, rawRect) = CaptureRaw(window.Handle, context);
++            using (raw)
++            {
++                context.Check();
++                DesktopSession.RequireInteractive();
++                var current = window.Geometry(app, context);
++                if (current.Pixels.Width != geometry.Pixels.Width || current.Pixels.Height != geometry.Pixels.Height || current.Dpi != geometry.Dpi)
++                    throw new NativeFailure("WINDOW_CHANGED", "The window size or display scale changed during capture; capture the window again");
++
++                // PrintWindow covers GetWindowRect including invisible DWM resize borders, while
++                // WindowState.Geometry and native input coordinates use the visible extended frame
++                // bounds. Crop to that exact rectangle so screenshot pixels map 1:1 to window units.
++                int offsetX = geometry.Pixels.Left - rawRect.Left;
++                int offsetY = geometry.Pixels.Top - rawRect.Top;
++                if (offsetX < 0 || offsetY < 0 || offsetX + geometry.Pixels.Width > raw.Width || offsetY + geometry.Pixels.Height > raw.Height)
++                    throw new NativeFailure("WINDOW_CHANGED", "The window bounds changed during screenshot capture; capture the window again");
++                using var bitmap = offsetX == 0 && offsetY == 0 && geometry.Pixels.Width == raw.Width && geometry.Pixels.Height == raw.Height
++                    ? (Bitmap)raw.Clone()
++                    : raw.Clone(new Rectangle(offsetX, offsetY, geometry.Pixels.Width, geometry.Pixels.Height), raw.PixelFormat);
++                using var stream = new MemoryStream();
++                bitmap.Save(stream, ImageFormat.Png);
++                context.Check();
++                var bytes = stream.ToArray();
++                if (4 * ((stream.Length + 2) / 3) > context.Config.MaxResponseBytes)
++                    throw new NativeFailure("NATIVE_RESPONSE_LIMIT", "The screenshot exceeds the configured response byte limit");
++                window.Observe(current);
++                return new
++                {
++                    mimeType = "image/png",
++                    data = Convert.ToBase64String(bytes),
++                    pixelWidth = bitmap.Width,
++                    pixelHeight = bitmap.Height,
++                    windowId = window.Id.ToString(CultureInfo.InvariantCulture),
++                    bounds = current.Bounds,
++                    coordinateSpace = "window-pixels",
++                };
++            }
++        }
++        finally
++        {
++            if (previousContext != 0) Win32.SetThreadDpiAwarenessContext(previousContext);
++        }
++    }
++
++    private static (Bitmap Bitmap, Win32.Rect Rect) CaptureRaw(nint handle, RequestContext context)
++    {
++        context.Check();
++        if (!Win32.GetWindowRect(handle, out var rectangle))
++            throw new NativeFailure("WINDOW_CHANGED", "The selected window geometry is unavailable; read fresh application state");
++        if (rectangle.Width <= 0 || rectangle.Height <= 0 || rectangle.Width > MaximumDimension || rectangle.Height > MaximumDimension)
++            throw new NativeFailure("WINDOW_CHANGED", "The window has no usable capture size");
++        var bitmap = new Bitmap(rectangle.Width, rectangle.Height, PixelFormat.Format32bppRgb);
++        try
++        {
++            using var graphics = Graphics.FromImage(bitmap);
++            nint hdc = graphics.GetHdc();
++            bool captured;
++            int error;
++            try
++            {
++                context.Check();
++                captured = PrintWindow(handle, hdc, PwRenderFullContent);
++                error = Marshal.GetLastWin32Error();
++            }
++            finally
++            {
++                graphics.ReleaseHdc(hdc);
++            }
++            context.Check();
++            if (!captured)
++                throw new NativeFailure("NATIVE_OPERATION", $"Windows could not capture the window with PrintWindow (Win32 error {error})");
++            return (bitmap, rectangle);
++        }
++        catch
++        {
++            bitmap.Dispose();
++            throw;
++        }
++    }
++
++    [DllImport("user32.dll", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool PrintWindow(nint hwnd, nint hdc, uint flags);
++}
